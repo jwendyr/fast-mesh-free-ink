@@ -4,8 +4,8 @@ there, otherwise download it.
 Default reader: argus-v3 (Hugging Face user ruiconte, MIT, a weight average of four Reader v3 fine-tunes, never trained on PHerc0841 or
 PHerc1447); reader-v3 (domenicor046, MIT) is kept as an option. Revisions and SHA-256 are fixed, so the file is always the one used for
 the results in WRITEUP.md. Default OUT: weights/<reader>.pth. The addresses are tried in their order; --url puts another address
-(or file://...) in front of them."""
-import argparse, hashlib, os, urllib.request
+(or file://...) in front of them. Changed in this repository in the lines marked CHANGED."""
+import argparse, hashlib, os, time, urllib.request
 
 READERS = {   # name: (addresses on the authors' pages, size, SHA-256); addresses of further copies can be added
     "argus-v3": (["https://huggingface.co/ruiconte/argus-v3/resolve/dc8eaad65adda3722a8c57d93fb5cb98811e845b/argus-v3.pth"], 272902857,
@@ -32,7 +32,8 @@ def main():
         if sha256(a.out) != SHA256: raise SystemExit(f"{a.out} exists but is another file; remove it first")
         print(a.out, "is already there, SHA-256 correct"); return
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True); part = a.out + ".part"
-    for url in ([a.url] if a.url else []) + URLS:
+    for t, url in enumerate(([a.url] if a.url else []) + URLS * 5):      # CHANGED: five tries, the server is busy at times
+        if t: time.sleep(5 * t)
         try:
             with urllib.request.urlopen(url) as r, open(part, "wb") as f:
                 while b := r.read(1 << 20): f.write(b)

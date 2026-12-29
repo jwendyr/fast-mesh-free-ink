@@ -6,11 +6,16 @@ from the umbilicus (recto -> verso), v = -z made orthogonal to w, u = the readin
 (3) a stack of height fields w = h_s(u, v), one every `step` voxels, each the weighted least-squares surface whose slope
 follows the local normals (so it runs along the sheet it starts on); (4) 17 CT layers along the local normal around each
 height field -> reader (argus-v3 or Reader v3, same network) -> p_s(u, v); (5) p is written back to the voxels between neighbouring height fields.
+Changed in this repository, in the places marked CHANGED. steady=True: the sheet directions come from a wider, smoothed estimate and
+the reader sees a sharpened copy of the crop (../sharpen.py). fast=True: the same steps with the quicker mathematics of ../fast_math.py.
+With both False this is the original of commit ed4f05e.
 Lift(...)(crops, outward) : list of uint8 (D,H,W) crops and unit outward directions (z,y,x) -> float32 ink maps."""
 import math
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+import fast_math                                                        # CHANGED
 
 
 def gauss1d(s, dev):
@@ -115,16 +120,23 @@ def fast_mad(x, valid, nb=2048):
 class Lift:
     def __init__(self, ckpt, device="cuda", step=2, tile=384, grid=8, layers=17, batch=12, smooth=4.0, flip_w=False, mirror=False,
                  rot180=True, iters=8, lam=0.05, amp=True, m7="", snap=1.0, mix=0.5, sharp=0.0, sharp_win=8.0,
-                 anch=1.0, smax=1e9, weigh=False, cg=60, fmad=False):
+                 anch=1.0, smax=1e9, weigh=False, cg=60, fmad=False, steady=False, fast=False):      # CHANGED: steady, fast
         from vesuvius.ink_detection.models.checkpoint import config_from_checkpoint, load_model_state, select_inference_weights
         from vesuvius.ink_detection.models.model import make_model
+        self.sharpen = None                                             # CHANGED: this line and the next four
+        self.steady = steady
+        if steady:
+            from sharpen import Sharpen
+            self.sharpen = Sharpen(256, device)
         self.nets = []                                                  # one reader, or several (comma-separated): their probabilities are averaged
         for c in str(ckpt).split(","):
             ck = torch.load(c, map_location="cpu", weights_only=True); _, st = select_inference_weights(ck); cfg = ck.get("config")
             if isinstance(cfg, dict) and isinstance(cfg.get("loss"), dict) and "terms" in cfg["loss"]:      # training-only entry (Reader v4) that
                 cfg["loss"] = {"bce_label_smoothing": 0.5, "dice_label_smoothing": 0.0}                  # the stock config parser rejects
             net = make_model(config_from_checkpoint(ck)); load_model_state(net, st); self.nets.append(net.to(device).eval())
-        self.net = self.nets[0]
+        self.net = self.nets[0]; self.fast = fast                       # CHANGED: fast, and the next two lines
+        self.dtype = fast_math.reader_dtype(device) if fast else torch.bfloat16
+        self.compiled = [fast_math.Reader(net, device) for net in self.nets] if fast else self.nets
         self.dev = torch.device(device); self.__dict__.update(step=step, tile=tile, grid=grid, layers=layers, batch=batch, smooth=smooth,
                                                               flip_w=flip_w, mirror=mirror, rot180=rot180, iters=iters, lam=lam, amp=amp, snap=snap, mix=mix,
                                                               sharp=sharp, sharp_win=sharp_win, anch=anch, smax=smax, weigh=weigh, cg=cg, fmad=fmad)
@@ -190,17 +202,23 @@ class Lift:
         h = torch.cummax(h, 0)[0] + 1e-3 * torch.arange(S, device=self.dev)[:, None, None]      # surfaces may touch, never cross
         return s, h
 
-    @torch.no_grad()
+    @torch.inference_mode()                                             # CHANGED: was no_grad
     def one(self, crop, outward, want=False):
         x = torch.as_tensor(crop, device=self.dev).float(); size = x.shape[0]; half = size / 2 - 0.5; T = self.tile
         m7 = self.surf(x) if self.surf else None
-        n, conf = sheet_normals(x, m7=m7, mix=self.mix); u, v, w = self.frame(n, conf, outward); s, h = self.heights(n, conf, u, v, w, size, m7, self.snap); S = len(s)
+        if self.fast and not self.surf:                                 # CHANGED: this branch and the next
+            (n0, c0), (n, conf) = fast_math.directions(x, self.steady); u, v, w = self.frame(n0, c0, outward)
+        elif self.steady:
+            (n0, c0), (n, conf) = fast_math.directions(x, True, tensor_field, fast_math.eig_lapack); u, v, w = self.frame(n0, c0, outward)
+        else:
+            n, conf = sheet_normals(x, m7=m7, mix=self.mix); u, v, w = self.frame(n, conf, outward)
+        s, h = self.heights(n, conf, u, v, w, size, m7, self.snap); S = len(s)
         H = F.interpolate(h[:, None], size=(T, T), mode="bilinear", align_corners=False)[:, 0]                        # (S,T,T)
         a = torch.arange(T, device=self.dev) + 0.5 - T / 2; V, U = torch.meshgrid(a, a, indexing="ij"); base = U[..., None] * u + V[..., None] * v
         gu = torch.gradient(H, dim=2)[0]; gv = torch.gradient(H, dim=1)[0]; nl = torch.sqrt(1 + gu ** 2 + gv ** 2)
         N = (w[None, None, None] - gu[..., None] * u - gv[..., None] * v) / nl[..., None]                               # unit normals (S,T,T,3)
         ks = torch.arange(self.layers, device=self.dev) - self.layers // 2; ks = -ks if self.flip_w else ks
-        P = torch.zeros((S, T, T), device=self.dev); G = torch.zeros_like(P); occ = torch.zeros(S, device=self.dev); vol = x[None, None]
+        P = torch.zeros((S, T, T), device=self.dev); G = torch.zeros_like(P); occ = torch.zeros(S, device=self.dev); vol = (self.sharpen(x).float() if self.sharpen else x)[None, None]      # CHANGED: sharpen
         for i in range(0, S, self.batch):
             c = base[None] + H[i:i + self.batch][..., None] * w; B = c.shape[0]
             q = c[:, None] + ks.view(1, -1, 1, 1, 1) * N[i:i + self.batch][:, None]                                      # (B,K,T,T,3)
@@ -210,9 +228,9 @@ class Lift:
             if not (occ[i:i + B] > 0.02).any():
                 continue
             inp = (fast_mad if self.fmad else robust_mad)(lay, ok)[:, None]; p = 0; fl = [(3, 4)] if self.rot180 == "only" else [()] + ([(3, 4)] if self.rot180 else [])
-            with torch.autocast(self.dev.type, dtype=torch.bfloat16, enabled=self.amp and self.dev.type == "cuda"):
+            with torch.autocast(self.dev.type, dtype=self.dtype, enabled=self.amp and self.dtype is not None and (self.fast or self.dev.type == "cuda")):      # CHANGED: dtype, also on the CPU
                 for f in fl:
-                    for net in self.nets:
+                    for net in self.compiled:                              # CHANGED: compiled
                         o = net(torch.flip(inp, f) if f else inp); o = o["ink"] if isinstance(o, dict) else o
                         o = o[0] if isinstance(o, (list, tuple)) else o; o = torch.sigmoid(o.float()); o = o.reshape(B, T, T)
                         p = p + (torch.flip(o, [t - 2 for t in f]) if f else o)

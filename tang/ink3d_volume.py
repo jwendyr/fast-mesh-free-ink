@@ -9,7 +9,7 @@ OUT.zarr    array "0": uint8, round(255 * ink probability), same shape and voxel
 Every prediction comes from one 256^3 crop (2.40 mm at 9.362 um, 2.21 mm at 8.64 um) and the direction from the umbilicus to the
 crop centre. Predictions of overlapping crops are averaged with a Gaussian window. Nothing else crosses a crop, and the settings
 below are the same for every scroll. The volume is swept in z, one square column of crops after the other. Finished parts are
-skipped when the same command is started again. --shard i/n gives each of n processes (one per GPU) its own columns."""
+skipped when the same command is started again. Changed in this repository in the lines marked CHANGED. --shard i/n gives each of n processes (one per GPU) its own columns."""
 import argparse, contextlib, hashlib, io, json, os, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -110,13 +110,14 @@ def run(vol, umb, out_path, lift, roi, shard=(0, 1), column=12, stride=STRIDE, m
                     for j in need(Z[nxt]):
                         if j not in ct: ct[j] = ahead.submit(read, j)
                 slab = np.concatenate([ct[j].result() for j in need(s)]); q = s - s // C * C; slab = slab[q:q + P]
+                slab = torch.from_numpy(np.ascontiguousarray(slab)).to(dev)  # CHANGED: the layer goes to the GPU once, not crop by crop
                 for j in [j for j in ct if j < s // C]: del ct[j]
                 for y in Y:
                     for x in X:
                         cr = slab[:, y - r0[0]:y - r0[0] + P, x - r0[1]:x - r0[1] + P]
-                        if np.count_nonzero(cr) < min_fill * cr.size: continue
+                        if int(torch.count_nonzero(cr)) < min_fill * cr.numel(): continue      # CHANGED: count on the GPU
                         d = np.array([0.0, *(np.array([y, x]) + P / 2 - centre(s + P / 2))]); m = np.linalg.norm(d); d = d / m if m > 1 else np.array([0.0, 0.0, 1.0])
-                        p = lift.one(np.ascontiguousarray(cr), d); v = lift.valid; crops += 1
+                        p = lift.one(cr, d); v = lift.valid; crops += 1
                         if not torch.isfinite(p).all(): raise SystemExit(f"non-finite prediction in the crop at z, y, x = {s}, {y}, {x}")
                         b = np.array([k * C, *o]); u0 = np.maximum(b, (s, y, x)); u1 = np.minimum(b + size, np.array((s, y, x)) + P)
                         A = tuple(slice(int(f), int(g_)) for f, g_ in zip(u0 - b, u1 - b)); D = tuple(slice(int(f), int(g_)) for f, g_ in zip(u0 - (s, y, x), u1 - (s, y, x)))
@@ -142,7 +143,7 @@ def main():
     vol = open_volume(a.volume, not a.credentials); roi = [parse_range(s, m) for s, m in zip((a.z, a.y, a.x), vol.shape)]
     with open(a.umbilicus) as f: umb = json.load(f)
     with open(a.reader, "rb") as f: sha = hashlib.sha256(f.read()).hexdigest()
-    with contextlib.redirect_stdout(io.StringIO()): lift = L.Lift(a.reader, device=a.device, amp=a.device.startswith("cuda"), **OPTS)      # the library prints the network configuration
+    with contextlib.redirect_stdout(io.StringIO()): lift = L.Lift(a.reader, device=a.device, amp=a.device.startswith("cuda") or OPTS.get("fast", False), **OPTS)      # the library prints the network configuration
     run(vol, umb, a.out, lift, roi, tuple(int(v) for v in a.shard.split("/")), a.column, meta=dict(volume=a.volume, voxel_um=a.um, reader_sha256=sha), workers=a.workers, dev=a.device)
 
 
