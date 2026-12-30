@@ -45,6 +45,8 @@ Seconds for one crop of 256 x 256 x 256 voxels, mean of two crops of PHerc1447, 
 
 The reader is compiled at the start of a run, about 20 to 40 seconds, so a run of only a few crops gains little, and on the A10 our 30 crops took slightly longer than with `--reference`. The figures "once compiled" come from the last 10 crops of one run, so take them as rounded. Most of the gain on the T4 is the reader: it no longer emulates bfloat16.
 
+On an RTX 2080 SUPER (8 GB, Windows with WSL2, `--column 4`, 90 crops, second of two runs): `--reference` 5.0 seconds per crop, fast 1.7, start included; `--original --reference` 4.4, `--original` 1.8. The two runs of one setting differed a lot (fast: 3.1 and 1.7), because the CT is read over the network. At most 6.5 GB of GPU memory was in use. These runs had the same corrections as below, except that the precision setting was replaced by a valid one instead of removed.
+
 The version of 29 December stopped with an error on every NVIDIA GPU (a precision setting that PyTorch refuses). This was corrected on 30 December, together with the sheet directions of `--original --reference`, whose solver asked for 66 GB of GPU memory and now runs on the CPU.
 
 ## What was made faster
