@@ -137,6 +137,10 @@ class Lift:
         self.net = self.nets[0]; self.fast = fast                       # CHANGED: fast, and the next two lines
         self.dtype = fast_math.reader_dtype(device) if fast else torch.bfloat16
         self.compiled = [fast_math.Reader(net, device) for net in self.nets] if fast else self.nets
+        self.quick = fast_math.Heights() if fast else None              # CHANGED: this line and the next two
+        self.back = fast_math.Compiled(fast_math.back) if fast else None
+        self.places = fast_math.Compiled(fast_math.places) if fast else fast_math.places
+        self.mad = fast_math.Mad() if fast else fast_mad if fmad else robust_mad
         self.dev = torch.device(device); self.__dict__.update(step=step, tile=tile, grid=grid, layers=layers, batch=batch, smooth=smooth,
                                                               flip_w=flip_w, mirror=mirror, rot180=rot180, iters=iters, lam=lam, amp=amp, snap=snap, mix=mix,
                                                               sharp=sharp, sharp_win=sharp_win, anch=anch, smax=smax, weigh=weigh, cg=cg, fmad=fmad)
@@ -212,7 +216,7 @@ class Lift:
             (n0, c0), (n, conf) = fast_math.directions(x, True, tensor_field, fast_math.eig_lapack); u, v, w = self.frame(n0, c0, outward)
         else:
             n, conf = sheet_normals(x, m7=m7, mix=self.mix); u, v, w = self.frame(n, conf, outward)
-        s, h = self.heights(n, conf, u, v, w, size, m7, self.snap); S = len(s)
+        s, h = self.quick(self, n, conf, u, v, w, size, blur) if self.quick and m7 is None and self.cg % 5 == 0 else self.heights(n, conf, u, v, w, size, m7, self.snap); S = len(s)      # CHANGED: quick
         H = F.interpolate(h[:, None], size=(T, T), mode="bilinear", align_corners=False)[:, 0]                        # (S,T,T)
         a = torch.arange(T, device=self.dev) + 0.5 - T / 2; V, U = torch.meshgrid(a, a, indexing="ij"); base = U[..., None] * u + V[..., None] * v
         gu = torch.gradient(H, dim=2)[0]; gv = torch.gradient(H, dim=1)[0]; nl = torch.sqrt(1 + gu ** 2 + gv ** 2)
@@ -220,21 +224,21 @@ class Lift:
         ks = torch.arange(self.layers, device=self.dev) - self.layers // 2; ks = -ks if self.flip_w else ks
         P = torch.zeros((S, T, T), device=self.dev); G = torch.zeros_like(P); occ = torch.zeros(S, device=self.dev); vol = (self.sharpen(x).float() if self.sharpen else x)[None, None]      # CHANGED: sharpen
         for i in range(0, S, self.batch):
-            c = base[None] + H[i:i + self.batch][..., None] * w; B = c.shape[0]
-            q = c[:, None] + ks.view(1, -1, 1, 1, 1) * N[i:i + self.batch][:, None]                                      # (B,K,T,T,3)
-            ins = (q.abs() <= half).all(-1)
-            lay = F.grid_sample(vol, (q / (size / 2)).flip(-1).view(1, B * self.layers, T, T, 3), mode="bilinear", padding_mode="border", align_corners=False)[0, 0]
+            B = len(H[i:i + self.batch]); q, ins = self.places(base, H[i:i + self.batch], w, N[i:i + self.batch], ks, half, size / 2)      # CHANGED: a function; q (B,K,T,T,3), ins: inside the crop
+            lay = F.grid_sample(vol, q.view(1, B * self.layers, T, T, 3), mode="bilinear", padding_mode="border", align_corners=False)[0, 0]
             lay = lay.view(B, self.layers, T, T); ok = ins & (lay > 0); occ[i:i + B] = ok.float().mean((1, 2, 3))
             if not (occ[i:i + B] > 0.02).any():
                 continue
-            inp = (fast_mad if self.fmad else robust_mad)(lay, ok)[:, None]; p = 0; fl = [(3, 4)] if self.rot180 == "only" else [()] + ([(3, 4)] if self.rot180 else [])
+            g = ok.float().mean(1) > 0.5                                # CHANGED: this line and the next two
+            if not g.any(): continue                                    # their answers would be multiplied by zero
+            inp = self.mad(lay, ok)[:, None]; p = 0; fl = [(3, 4)] if self.rot180 == "only" else [()] + ([(3, 4)] if self.rot180 else [])
             with torch.autocast(self.dev.type, dtype=self.dtype, enabled=self.amp and self.dtype is not None and (self.fast or self.dev.type == "cuda")):      # CHANGED: dtype, also on the CPU
                 for f in fl:
                     for net in self.compiled:                              # CHANGED: compiled
                         o = net(torch.flip(inp, f) if f else inp); o = o["ink"] if isinstance(o, dict) else o
                         o = o[0] if isinstance(o, (list, tuple)) else o; o = torch.sigmoid(o.float()); o = o.reshape(B, T, T)
                         p = p + (torch.flip(o, [t - 2 for t in f]) if f else o)
-            G[i:i + B] = (ok.float().mean(1) > 0.5).float(); P[i:i + B] = p / (len(fl) * len(self.nets)) * G[i:i + B]
+            G[i:i + B] = g.float(); P[i:i + B] = p / (len(fl) * len(self.nets)) * G[i:i + B]
         if self.sharp > 0:                                              # single-sheet localisation: along the stack, keep the ink on the
             k = max(1, int(round(self.sharp_win / self.step)))          # surface where the reader answers most strongly (soft non-maximum
             M = F.max_pool1d(P.permute(1, 2, 0).reshape(-1, 1, S), 2 * k + 1, 1, k).reshape(T, T, S).permute(2, 0, 1)   # suppression in the crop)
@@ -249,12 +253,14 @@ class Lift:
         if self.weigh:                                                  # answers exist only between the first and the last surface, where most layers are inside
             inr = ((W >= Hc[:, :1]) & (W <= Hc[:, -1:])).float(); Rv = torch.stack([Rv * inr, mixw(G.permute(1, 2, 0).reshape(-1, S)) * inr])
         Rv = Rv.reshape(-1, T * T, len(wi)).transpose(1, 2).reshape(1, -1, len(wi), T, T)
-        g = torch.arange(size, device=self.dev) - half; Z, Y, X = torch.meshgrid(g, g, g, indexing="ij"); Q = torch.stack([Z, Y, X], -1)
-        cu, cv, cw = Q @ u, Q @ v, Q @ w
-        co = torch.stack([cu / (T / 2), cv / (T / 2), 2 * (cw - wi[0] + 0.5) / len(wi) - 1], -1)[None]
+        g = torch.arange(size, device=self.dev) - half
+        co = (self.back if self.fast else fast_math.back)(g, u, v, w, T / 2, wi[0], float(len(wi)))[None]      # CHANGED: a function
         out = F.grid_sample(Rv, co, mode="bilinear", padding_mode="zeros", align_corners=False)[0]
         self.valid = out[1] if self.weigh else None; out = out[0] * (x > 0)      # blend: sum(window * out) / sum(window * valid)
         return (out, dict(u=u, v=v, w=w, s=s, h=h, H=H, P=P, conf=conf)) if want else out
+
+    def warm(self):                                                     # CHANGED: new; compiles everything on a noise crop
+        if self.fast and self.dev.type == "cuda": self.one(torch.rand((256,) * 3, device=self.dev) * 200 + 20, np.array([0.0, 0.0, 1.0]))
 
     def __call__(self, crops, outwards):
         return np.stack([self.one(c, o).cpu().numpy() for c, o in zip(crops, outwards)])

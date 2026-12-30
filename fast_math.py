@@ -4,6 +4,7 @@
   instead of an iterative solver on the CPU;
 - structure_tensor: blur and halving in one strided pass per axis instead of a blur at full resolution, which is the same sum of voxels;
 - directions: every tensor is computed once and kept as its six different entries;
+- Heights: the conjugate gradients that shape the sheet surfaces, compiled so that five steps are a few GPU calls instead of 200;
 - Reader: the ink network compiled by PyTorch, in the half precision that the hardware has natively."""
 import math
 
@@ -109,3 +110,88 @@ class Reader:
         except torch.OutOfMemoryError: raise
         except Exception as e:                                          # no compiler, for example
             print(f"torch.compile is not available here ({type(e).__name__}); the reader runs uncompiled", flush=True); self.run = self.plain; return self.run(x)
+
+
+class Compiled:
+    """a function compiled by PyTorch at its first call; if the machine cannot compile it, it runs as it is"""
+
+    def __init__(self, f): self.f, self.run, self.tried = f, torch.compile(f), False
+
+    def __call__(self, *a):
+        if self.tried: return self.run(*a)
+        self.tried = True
+        try: return self.run(*a)
+        except torch.OutOfMemoryError: raise
+        except Exception as e: print(f"torch.compile is not available here ({type(e).__name__})", flush=True); self.run = self.f; return self.run(*a)
+
+
+def places(base, h, w, n, ks, half, unit):
+    """where the reader's layers lie: (B,K,T,T,3), xyz in grid_sample's units, and whether that is inside the crop"""
+    q = (base[None] + h[..., None] * w)[:, None] + ks.view(1, -1, 1, 1, 1) * n[:, None]; return (q / unit).flip(-1), (q.abs() <= half).all(-1)
+
+
+def back(g, u, v, w, unit, w0, n):
+    """for every voxel of the crop, its place in the stack of answers (D,H,W,3)"""
+    z, y, x = g[:, None, None], g[None, :, None], g[None, None, :]; at = lambda a: z * a[0] + y * a[1] + x * a[2]
+    return torch.stack([at(u) / unit, at(v) / unit, 2 * (at(w) - w0 + 0.5) / n - 1], -1)
+
+
+BINS = 2048                                                             # histogram of 0..256 in steps of 1/8, as in fast_mad
+
+
+def _bins(x, valid): return torch.where(valid, (x * (BINS / 256)).int().clamp(0, BINS - 1) + BINS * torch.arange(x.shape[0], device=x.device, dtype=torch.int32).view(-1, 1, 1, 1), BINS * x.shape[0])
+
+
+def _scale(x, valid, lo, hi, med, m, enough): return torch.where(valid & enough, (torch.minimum(torch.maximum(x, lo), hi) - med) / m.clamp_min(1e-3), 0.0)
+
+
+class Mad:
+    """fast_mad with the invalid voxels in a bin of their own, so that nothing has to be picked out on the GPU"""
+
+    def __init__(self): self.bins, self.scale = Compiled(_bins), Compiled(_scale)
+
+    def __call__(self, x, valid):
+        N, nb, bw, dev = x.shape[0], BINS, 256 / BINS, x.device; h = torch.bincount(self.bins(x, valid).flatten(), minlength=N * nb + 1)[:-1].view(N, nb).double(); n = h.sum(1, keepdim=True); c = h.cumsum(1)
+
+        def qt(f):
+            t = f * n; i = torch.searchsorted(c, t).clamp(max=nb - 1); p = c.gather(1, i) - h.gather(1, i); return (i + ((t - p) / h.gather(1, i).clamp_min(1)).clamp(0, 1)) * bw
+        lo, hi, med = qt(.01), qt(.99), qt(.5); d = (((torch.arange(nb, device=dev) + .5) * bw)[None] - med).abs(); o = d.argsort(1)
+        i = torch.searchsorted(h.gather(1, o).cumsum(1), .5 * n).clamp(max=nb - 1); m = 1.4826 * d.gather(1, o).gather(1, i)
+        return self.scale(x, valid, *(t.float().view(N, 1, 1, 1) for t in (lo, hi, med, m)), n.view(N, 1, 1, 1) >= 2000)
+
+
+def _system(t, wu, wv, anchor, lam):
+    """the matrix of the least-squares surfaces times t (S,G,G): slopes, thin plate, weak anchor"""
+    du = wu * (t[:, :, 1:] - t[:, :, :-1]); dv = wv * (t[:, 1:] - t[:, :-1]); o = anchor * t
+    o = o - F.pad(du, (0, 1)) + F.pad(du, (1, 0)) - F.pad(dv, (0, 0, 0, 1)) + F.pad(dv, (0, 0, 1, 0))
+    ku = t[:, :, 2:] - 2 * t[:, :, 1:-1] + t[:, :, :-2]; kv = t[:, 2:] - 2 * t[:, 1:-1] + t[:, :-2]
+    return o + lam * (F.pad(ku, (0, 2)) - 2 * F.pad(ku, (1, 1)) + F.pad(ku, (2, 0)) + F.pad(kv, (0, 0, 0, 2)) - 2 * F.pad(kv, (0, 0, 1, 1)) + F.pad(kv, (0, 0, 2, 0)))
+
+
+def _steps(x, r, p, rs, wu, wv, anchor, lam):
+    for _ in range(5):
+        Ap = _system(p, wu, wv, anchor, lam); al = rs / (p * Ap).sum((1, 2), keepdim=True).clamp_min(1e-12); x = x + al * p; r = r - al * Ap
+        rn = (r * r).sum((1, 2), keepdim=True); p = r + rn / rs.clamp_min(1e-12) * p; rs = rn
+    return x, r, p, rs
+
+
+class Heights:
+    """Lift.heights without a surface map: the same equations and the same number of steps"""
+
+    def __init__(self): self.run = Compiled(_steps)
+
+    def __call__(self, L, n, conf, u, v, w, size, blur):
+        G = L.tile // L.grid; a = (torch.arange(G, device=L.dev) + 0.5) * L.grid - L.tile / 2; R = 0.5 * size * math.sqrt(3); s = torch.arange(-R, R, L.step, device=L.dev)
+        ext = (size / 2 - 0.5) * w.abs().sum(); s = s[(s >= -ext) & (s <= ext) & (s.abs() <= L.smax)]; S = len(s)
+        nw = torch.einsum("azyx,a->zyx", n, w); sg = torch.where(nw < 0, -1.0, 1.0); nw = (nw * sg).clamp_min(0.25)
+        fld = torch.stack([-torch.einsum("azyx,a->zyx", n, u) * sg / nw, -torch.einsum("azyx,a->zyx", n, v) * sg / nw, torch.ones_like(nw)]) * conf; fld = blur(fld[:, None], L.smooth / 4).transpose(0, 1)
+        V, U = torch.meshgrid(a, a, indexing="ij"); base = U[..., None] * u + V[..., None] * v; anchor = L.anch * torch.exp(-(U ** 2 + V ** 2) / (2 * (2 * L.grid) ** 2))
+        h = s[:, None, None].expand(S, G, G).contiguous()
+        for it in range(L.iters):
+            f = F.grid_sample(fld, ((base[None] + h[..., None] * w) / (size / 2)).flip(-1)[None], mode="bilinear", padding_mode="zeros", align_corners=False)[0]; k = f[2].clamp_min(1e-4); gu, gv, cw = f[0] / k, f[1] / k, f[2] + 1e-3
+            wu = 0.5 * (cw[:, :, 1:] + cw[:, :, :-1]); wv = 0.5 * (cw[:, 1:] + cw[:, :-1]); tu = wu * 0.5 * (gu[:, :, 1:] + gu[:, :, :-1]) * L.grid; tv = wv * 0.5 * (gv[:, 1:] + gv[:, :-1]) * L.grid
+            b = anchor * s[:, None, None] - F.pad(tu, (0, 1)) + F.pad(tu, (1, 0)) - F.pad(tv, (0, 0, 0, 1)) + F.pad(tv, (0, 0, 1, 0))
+            x = h; r = b - _system(x, wu, wv, anchor, L.lam); p = r; rs = (r * r).sum((1, 2), keepdim=True)
+            for _ in range(L.cg // 5): x, r, p, rs = self.run(x, r, p, rs, wu, wv, anchor, L.lam)
+            h = 0.3 * h + 0.7 * x if it < L.iters - 1 else x
+        return s, torch.cummax(h, 0)[0] + 1e-3 * torch.arange(S, device=L.dev)[:, None, None]

@@ -21,7 +21,7 @@ python ink3d.py PHerc1447 out.zarr --z 13000:14500
 
 `--list` shows the 16 scrolls that are ready to run. Any other uint8 zarr works with its address, `--umbilicus` and `--um`. The CT is read from the Vesuvius Challenge open data while the program runs. The output is `out.zarr/0`, uint8, 255 = ink, on the voxel grid of the CT. The same command continues a run that was stopped. `--z`, `--y`, `--x`, `--device`, `--shard` (one process per GPU) and `--column 4` (GPUs under 24 GB) work as in Yupeng Tang's program.
 
-Two switches bring back the earlier versions, to compare: `--reference` uses the slower mathematics, and `--original` leaves out the steadier directions and the sharpening. Both together are Yupeng Tang's method.
+Two switches bring back the earlier versions, to compare (`--quick` is described under Speed): `--reference` uses the slower mathematics, and `--original` leaves out the steadier directions and the sharpening. Both together are Yupeng Tang's method.
 
 ## Speed
 
@@ -33,19 +33,20 @@ Seconds for one crop of 256 x 256 x 256 voxels, mean of two crops of PHerc1447, 
 | fast, full precision | 35.0 | 1.2 times as fast |
 | fast, bfloat16 (the default where the processor has it) | 20.8 | 2.0 times as fast |
 
-**On a GPU** (30 December 2026, PyTorch 2.14.1 with CUDA 13.0, one GPU and 4 CPU cores, 30 crops of PHerc1447, reading the CT over the network included):
+**On a GPU** (30 December 2026, PyTorch 2.14.1 with CUDA 13.0, one GPU and 4 CPU cores): the whole program on 90 crops of PHerc1447, model loading and reading the CT over the network included.
 
 | | Tesla T4 (16 GB) | A10 (24 GB) |
 |---|---|---|
-| `--reference` | 6.6 seconds per crop | 1.7 |
-| fast, first run, compilation included | 2.4 | 1.9 |
-| fast, once compiled | 1.2, 5 times as fast | 0.6, 2.5 times as fast |
-| `--original --reference` | 6.0 | 1.3 |
-| `--original`, once compiled | 1.2, 5 times as fast | 0.6, 2 times as fast |
+| `--reference` | 9 min 47 s | 2 min 42 s |
+| fast, very first run, which compiles | 2 min 23 s | 1 min 39 s |
+| fast, later runs | 1 min 48 s, 5.4 times as fast | 1 min 3 s, 2.6 times as fast |
+| `--quick`, later runs | 1 min 12 s, 8 times as fast | 44 s, 3.7 times as fast |
 
-The reader is compiled at the start of a run, about 20 to 40 seconds, so a run of only a few crops gains little, and on the A10 our 30 crops took slightly longer than with `--reference`. The figures "once compiled" come from the last 10 crops of one run, so take them as rounded. Most of the gain on the T4 is the reader: it no longer emulates bfloat16.
+On a long run the start hardly counts. Seconds per crop over the last 60 of these crops: 6.4, 1.0 and 0.6 on the T4, and 1.7, 0.5 and 0.3 on the A10, for `--reference`, fast and `--quick`.
 
-On an RTX 2080 SUPER (8 GB, Windows with WSL2, `--column 4`, 90 crops, second of two runs): `--reference` 5.0 seconds per crop, fast 1.7, start included; `--original --reference` 4.4, `--original` 1.8. The two runs of one setting differed a lot (fast: 3.1 and 1.7), because the CT is read over the network. At most 6.5 GB of GPU memory was in use. These runs had the same corrections as below, except that the precision setting was replaced by a valid one instead of removed.
+**`--quick`** reads every sheet once, where the method reads it twice, the second time upside down, and averages the two. The output is not the same: correlation 0.987 with the full one. We measured what that costs on the four labelled windows of PHerc1447 that steady-mesh-free-ink reports: area under the curve 0.8567 against 0.8570, difference 0.000 (95% interval -0.005 to 0.005, blocks of 200 pixels). That is one scroll, so it is off unless you ask for it. Reading fewer of the overlapping crops was tried as well and left out: half of them lost 0.008 (0.004 to 0.012), a quarter of them lost 0.06.
+
+An earlier version of the same day, without the improvements to surfaces, reading ahead and start, on an RTX 2080 SUPER (8 GB, Windows with WSL2, `--column 4`, 90 crops, second of two runs): `--reference` 5.0 seconds per crop, fast 1.7, start included; `--original --reference` 4.4, `--original` 1.8. The two runs of one setting differed a lot (fast: 3.1 and 1.7), because the CT is read over the network. At most 6.5 GB of GPU memory was in use. These runs had the same corrections as below, except that the precision setting was replaced by a valid one instead of removed.
 
 The version of 29 December stopped with an error on every NVIDIA GPU (a precision setting that PyTorch refuses). This was corrected on 30 December, together with the sheet directions of `--original --reference`, whose solver asked for 66 GB of GPU memory and now runs on the CPU.
 
@@ -57,9 +58,12 @@ The version of 29 December stopped with an error on every NVIDIA GPU (a precisio
 | Blur before it | at full resolution, then halved | blur and halving in one strided pass per axis, which gives the same sums |
 | Structure tensor | nine entries, one of the two scales computed twice | six different entries, each scale once |
 | Ink reader | bfloat16 on every GPU, also those that only emulate it | compiled by PyTorch, channels-last, in the half precision the hardware has: bfloat16, or float16 on older GPUs such as the T4 |
-| Volume sweep | every crop copied to the GPU, though neighbours share most voxels | each layer copied once |
+| Sheet surfaces | 240 steps of conjugate gradients per crop, thousands of small GPU calls | the same steps, compiled five at a time (133 to 21 milliseconds per crop on the A10, 165 to 27 on the T4) |
+| Places to read, grey scale, writing back | many full-size intermediate arrays | compiled into single passes; voxels without data are no longer picked out one by one |
+| Volume sweep | every crop copied to the GPU, though neighbours share most voxels; one layer read ahead | each layer copied once; two layers and the start of the next column read ahead |
+| Start | compiles on every machine restart | compiles while the first CT arrives, and keeps the result in `~/.cache/fast-mesh-free-ink` |
 
-About 80% of the time is the reader network itself, so that sets the limit.
+About 80% of the time is now the reader network itself, on every machine we tried, so that sets the limit. We tried TensorRT on the A10 (no faster than the compiled reader) and six other ways to arrange its three-dimensional convolutions (none faster).
 
 ## Is the output the same?
 
@@ -75,7 +79,7 @@ The few larger differences, up to 0.7, are single voxels. We think they lie wher
 
 **Whole program.** From a fresh clone with the pinned packages, one block of 128 x 128 x 128 voxels of PHerc1447 (z 13568, y 2688, x 2688) took 4.1 minutes on 4 CPU cores, compilation included, against 7.9 minutes for the script in steady-mesh-free-ink. The two outputs differ by 0.17 of 255 on average and by 2 at most. Against the output that was scored there, which was made on a GPU, the correlation is 0.99995.
 
-**On a GPU**, the same comparison with `--reference` on those 30 crops: correlation 0.99996 on the T4 and 0.99997 on the A10, mean difference 0.13 and 0.07 of 255, largest 7 and 5.
+**On a GPU**, the same comparison with `--reference` on those 90 crops: correlation 0.99995 on the T4 and 0.99997 on the A10, mean difference 0.13 and 0.07 of 255, largest 7. The labelled windows of PHerc1447 give 0.857, as published in steady-mesh-free-ink.
 
 `--original --reference` gives exactly the output of Yupeng Tang's code (checked on one crop on the CPU).
 

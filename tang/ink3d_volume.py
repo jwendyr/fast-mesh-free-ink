@@ -92,23 +92,35 @@ def run(vol, umb, out_path, lift, roi, shard=(0, 1), column=12, stride=STRIDE, m
     i, n = shard; cols = [cols[k] for k in np.random.default_rng(0).permutation(len(cols))][i::n]; K = range(roi[0][0] // C, (roi[0][1] - 1) // C + 1)   # output chunk layers
     if not 0 <= i < n: raise SystemExit("--shard i/n needs 0 <= i < n")
     ex, ahead = ThreadPoolExecutor(workers), ThreadPoolExecutor(1); t0 = time.time(); crops = layers = 0; todo = len(cols) * len(K)
-    for c in cols:
+    early = {}                                                          # CHANGED: this function and the next line; layers of the next column, read while this one ends
+
+    def look_ahead(c):                                                  # the reads that the first crop layer of column c needs
+        flag = f"{out_path}/done/{c[0]}_{c[1]}"; k0 = K[0]
+        if os.path.exists(flag):
+            with open(flag) as f: k0 = int(f.read()) + 1
+        if k0 > K[-1] or any(q[0] == c for q in early): return
+        o = np.maximum(np.array(c) * B, lo[1:]); e = np.minimum((np.array(c) + 1) * B, hi[1:]); Y, X = (starts(u, v, stride) for u, v in zip(o, e)); r0 = np.array([Y[0], X[0]]); r1 = np.array([Y[-1], X[-1]]) + P
+        s = starts(max(k0 * C, int(lo[0])), hi[0], stride)[0]
+        for j in range(s // C, (s + P - 1) // C + 1): early[c, j] = ahead.submit(read_box, vol, (j * C, *r0), ((j + 1) * C, *r1), ex)
+    if cols: look_ahead(cols[0]); lift.warm()                           # CHANGED: the first compilation happens while the first layers arrive
+    for ci, c in enumerate(cols):
         flag = f"{out_path}/done/{c[0]}_{c[1]}"; k0 = K[0]
         if os.path.exists(flag):
             with open(flag) as f: k0 = int(f.read()) + 1                # first chunk layer still to write
         todo -= k0 - K[0]
         if k0 > K[-1]: continue
         o = np.maximum(np.array(c) * B, lo[1:]); e = np.minimum((np.array(c) + 1) * B, hi[1:]); Y, X = (starts(u, v, stride) for u, v in zip(o, e)); r0 = np.array([Y[0], X[0]]); r1 = np.array([Y[-1], X[-1]]) + P
-        read = lambda j: read_box(vol, (j * C, *r0), ((j + 1) * C, *r1), ex); ct = {}; need = lambda s: range(s // C, (s + P - 1) // C + 1)
+        read = lambda j: read_box(vol, (j * C, *r0), ((j + 1) * C, *r1), ex); ct = {j: early.pop((c, j)) for j in [q[1] for q in early if q[0] == c]}; early.clear(); need = lambda s: range(s // C, (s + P - 1) // C + 1)
         size = (P + C, *(int(v) for v in e - o)); acc, ws = torch.zeros(size, device=dev), torch.zeros(size, device=dev); z_lo = max(k0 * C, int(lo[0])); Z = list(starts(z_lo, hi[0], stride)); nxt = 0
         for k in range(k0, K[-1] + 1):                                  # the buffers cover z = k*C ... k*C + P + C
             while nxt < len(Z) and Z[nxt] < min((k + 1) * C, int(hi[0])):
                 s = Z[nxt]; nxt += 1
                 for j in need(s):
                     if j not in ct: ct[j] = ahead.submit(read, j)
-                if nxt < len(Z):                                        # read the next layer while this one is computed
-                    for j in need(Z[nxt]):
+                for z in Z[nxt:nxt + 2]:                                # CHANGED: the next two crop layers are read while this one is computed
+                    for j in need(z):
                         if j not in ct: ct[j] = ahead.submit(read, j)
+                if nxt >= len(Z) - 1 and ci + 1 < len(cols): look_ahead(cols[ci + 1])      # CHANGED: and then the next column
                 slab = np.concatenate([ct[j].result() for j in need(s)]); q = s - s // C * C; slab = slab[q:q + P]
                 slab = torch.from_numpy(np.ascontiguousarray(slab)).to(dev)  # CHANGED: the layer goes to the GPU once, not crop by crop
                 for j in [j for j in ct if j < s // C]: del ct[j]
