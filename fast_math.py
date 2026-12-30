@@ -93,7 +93,7 @@ class Reader:
     """the ink network in channels-last layout, compiled at the first call; if the machine cannot compile it, it runs as it is"""
 
     def __init__(self, net, device):
-        if torch.device(device).type == "cuda": torch.backends.cuda.matmul.fp32_precision = "high"; torch.backends.cudnn.benchmark = True
+        if torch.device(device).type == "cuda": torch.backends.cudnn.benchmark = True
         net.depth_fusion.to(memory_format=torch.channels_last_3d); net.network.to(memory_format=torch.channels_last); self.net = net
         self.run = torch.compile(self.plain); self.tried = False
 

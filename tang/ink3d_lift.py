@@ -68,7 +68,7 @@ def sheet_normals(x, sig_grad=1.0, sig_int=4.0, m7=None, mix=0.5):
     else:
         M = tensor_field(x, sig_grad, sig_int)
     tr = M.diagonal(dim1=-2, dim2=-1).sum(-1); M = M / (tr[..., None, None] + 1e-6)
-    ev, vec = torch.linalg.eigh(M.double().cpu() if x.device.type == "cpu" else M)
+    ev, vec = torch.linalg.eigh(M.double().cpu())      # CHANGED: always on the CPU; the batched GPU solver asks for 66 GB here (PyTorch 2.14)
     n = vec[..., 2].float().to(x.device); ev = ev.float().to(x.device)
     conf = (ev[..., 2] - ev[..., 1]) * (tr > 0.02 * tr[tr > 0].median() if (tr > 0).any() else tr > 0)
     return n.permute(3, 0, 1, 2), conf
