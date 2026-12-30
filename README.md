@@ -63,7 +63,7 @@ The version of 29 December stopped with an error on every NVIDIA GPU (a precisio
 | Volume sweep | every crop copied to the GPU, though neighbours share most voxels; one layer read ahead | each layer copied once; two layers and the start of the next column read ahead |
 | Start | compiles on every machine restart | compiles while the first CT arrives, and keeps the result in `~/.cache/fast-mesh-free-ink` |
 
-About 80% of the time is now the reader network itself, on every machine we tried, so that sets the limit. We tried TensorRT on the A10 (no faster than the compiled reader) and six other ways to arrange its three-dimensional convolutions (none faster).
+About 80% of the time is now the reader network itself, on every machine we tried, so that sets the limit. We tried TensorRT on the A10 (no faster than the compiled reader) and five other ways to arrange its three-dimensional convolutions (none faster).
 
 ## Is the output the same?
 
